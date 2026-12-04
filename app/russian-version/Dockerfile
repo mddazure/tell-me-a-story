@@ -13,7 +13,8 @@ RUN addgroup -g 1001 -S nodejs && \
 COPY package*.json ./
 
 # Install dependencies (production only)
-RUN npm install --omit=dev && \
+ARG NPM_REGISTRY=https://registry.npmjs.org/
+RUN npm install --omit=dev --registry="$NPM_REGISTRY" && \
     npm cache clean --force
 
 # Copy source code

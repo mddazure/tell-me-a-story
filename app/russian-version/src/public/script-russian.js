@@ -6,6 +6,397 @@ class RussianStoryGenerator {
         this.currentQuestionType = null;
         this.isLoading = false;
         this.initializeEventListeners();
+        this.initializeSpeech();
+    }
+
+    initializeSpeech() {
+        this.speechSupported = 'speechSynthesis' in window &&
+            'SpeechSynthesisUtterance' in window;
+        this.speechState = 'idle';
+        this.speechSession = 0;
+        this.speechStoryReady = false;
+        this.speechVoices = [];
+        this.activeUtterance = null;
+        this.speechMethod = 'browser';
+        this.selectedSpeechVoices = {};
+        this.azureSpeech = { enabled: false, voices: [], maxTextLength: 1500 };
+        this.azureConfigStatus = 'loading';
+        this.azureAudioCache = new Map();
+        this.azureAudio = null;
+        this.azureAudioReady = false;
+        this.azureAudioUrl = null;
+        this.azureAbortController = null;
+        this.speechControls = {
+            method: document.getElementById('speechMethod'),
+            read: document.getElementById('readStoryBtn'),
+            pause: document.getElementById('pauseSpeechBtn'),
+            stop: document.getElementById('stopSpeechBtn'),
+            voice: document.getElementById('speechVoice'),
+            rate: document.getElementById('speechRate'),
+            status: document.getElementById('speechStatus')
+        };
+        this.speechControls.read.addEventListener('click', () => this.startReading());
+        this.speechControls.pause.addEventListener('click', () => this.toggleSpeechPause());
+        this.speechControls.stop.addEventListener('click', () => this.stopReading());
+        this.speechControls.method.addEventListener('change', () => this.changeSpeechMethod());
+        this.speechControls.voice.addEventListener('change', () => {
+            this.selectedSpeechVoices[this.speechMethod] = this.speechControls.voice.value;
+        });
+        window.addEventListener('pagehide', () => this.stopReading());
+
+        if (this.speechSupported) {
+            window.speechSynthesis.addEventListener('voiceschanged', () => this.refreshSpeechVoices());
+            this.refreshSpeechVoices();
+        } else {
+            this.updateSpeechControls();
+        }
+        this.speechConfigPromise = this.loadAzureSpeechConfig();
+    }
+
+    async loadAzureSpeechConfig() {
+        try {
+            const response = await fetch('/api/speech/config');
+            if (!response.ok) throw new Error(`Speech configuration HTTP ${response.status}`);
+            const config = await response.json();
+            if (typeof config.enabled !== 'boolean' || !Array.isArray(config.voices) ||
+                !Number.isInteger(config.maxTextLength) || config.maxTextLength < 100 ||
+                config.maxTextLength > 1500 || config.voices.some(voice =>
+                    typeof voice.id !== 'string' || typeof voice.name !== 'string')) {
+                throw new Error('Invalid speech configuration');
+            }
+            this.azureSpeech = config;
+            this.azureConfigStatus = 'ready';
+        } catch (error) {
+            console.error('Error loading Azure Speech configuration:', error);
+            this.azureSpeech = { enabled: false, voices: [], maxTextLength: 1500 };
+            this.azureConfigStatus = 'error';
+        }
+        if (this.speechMethod === 'azure') this.populateSpeechVoices();
+    }
+
+    changeSpeechMethod() {
+        this.selectedSpeechVoices[this.speechMethod] = this.speechControls.voice.value;
+        this.stopReading();
+        this.speechMethod = this.speechControls.method.value;
+        this.populateSpeechVoices();
+    }
+
+    getSpeechVoices() {
+        return this.speechMethod === 'browser' ? this.speechVoices :
+            this.azureSpeech.voices.map(voice => ({
+                voiceURI: voice.id, name: voice.name, lang: 'ru-RU'
+            }));
+    }
+
+    refreshSpeechVoices() {
+        this.speechVoices = window.speechSynthesis.getVoices()
+            .filter(voice => /^ru(?:-|$)/i.test(voice.lang));
+        if (this.speechMethod === 'browser') this.populateSpeechVoices();
+    }
+
+    populateSpeechVoices() {
+        const selectedVoice = this.selectedSpeechVoices[this.speechMethod] ||
+            this.speechControls.voice.value;
+        const voices = this.getSpeechVoices();
+        this.speechControls.voice.replaceChildren();
+        voices.forEach(voice => {
+            const option = document.createElement('option');
+            option.value = voice.voiceURI;
+            option.textContent = `${voice.name} (${voice.lang})`;
+            this.speechControls.voice.appendChild(option);
+        });
+        const preferredVoice = voices.find(voice => voice.voiceURI === selectedVoice) ||
+            voices.find(voice => voice.default) || voices[0];
+        if (preferredVoice) {
+            this.speechControls.voice.value = preferredVoice.voiceURI;
+        }
+        this.updateSpeechControls();
+    }
+
+    updateSpeechControls(message) {
+        const active = this.speechState !== 'idle';
+        const azure = this.speechMethod === 'azure';
+        const available = azure ? this.azureSpeech.enabled && this.azureSpeech.voices.length > 0 :
+            this.speechSupported && this.speechVoices.length > 0;
+        const awaitingPlay = this.speechState === 'awaiting-play';
+        this.speechControls.read.disabled = !available || !this.speechStoryReady || (active && !awaitingPlay);
+        this.speechControls.read.textContent = awaitingPlay ? 'Воспроизвести' : 'Читать вслух';
+        this.speechControls.pause.disabled = !active || this.speechState === 'loading' || awaitingPlay;
+        this.speechControls.stop.disabled = !active;
+        this.speechControls.voice.disabled = !available || active;
+        this.speechControls.rate.disabled = !available || active;
+        this.speechControls.pause.textContent = this.speechState === 'paused' ? 'Продолжить' : 'Пауза';
+
+        if (message) {
+            this.speechControls.status.textContent = message;
+        } else if (azure && this.azureConfigStatus === 'loading') {
+            this.speechControls.status.textContent = 'Проверяем доступность Azure Speech...';
+        } else if (azure && this.azureConfigStatus === 'error') {
+            this.speechControls.status.textContent =
+                'Не удалось проверить Azure Speech. Обновите страницу или выберите «Браузер».';
+        } else if (azure && !available) {
+            this.speechControls.status.textContent =
+                'Azure Speech не настроена на сервере. Выберите «Браузер» или обратитесь к администратору.';
+        } else if (!azure && !this.speechSupported) {
+            this.speechControls.status.textContent = 'Этот браузер не поддерживает чтение вслух.';
+        } else if (active) {
+            const messages = {
+                loading: 'Подготавливаем аудио...',
+                'awaiting-play': 'Аудио готово. Нажмите «Воспроизвести».',
+                paused: 'Чтение приостановлено.',
+                reading: 'Читаем рассказ...'
+            };
+            this.speechControls.status.textContent = messages[this.speechState];
+        } else if (!available) {
+            this.speechControls.status.textContent =
+                'Русский голос недоступен. Проверьте голосовые настройки устройства или попробуйте другой браузер.';
+        } else {
+            this.speechControls.status.textContent = this.speechStoryReady ?
+                'Рассказ готов к чтению.' : 'Сначала создайте рассказ.';
+        }
+    }
+
+    startReading() {
+        if (this.speechMethod === 'azure' && this.speechState === 'awaiting-play') {
+            this.playAzureAudio(this.speechSession);
+            return;
+        }
+        if (!this.speechStoryReady || this.speechState !== 'idle') return;
+        if (this.speechMethod === 'browser' && !this.speechSupported) return;
+        if (this.speechMethod === 'azure' && !this.azureSpeech.enabled) return;
+        const voice = this.getSpeechVoices().find(item => item.voiceURI === this.speechControls.voice.value);
+        if (!voice) {
+            this.populateSpeechVoices();
+            return;
+        }
+
+        this.stopReading();
+        this.readingVoice = voice;
+        this.readingRate = Number(this.speechControls.rate.value);
+        const text = `${this.currentTitle}.\n${this.currentStory}`;
+        this.speechChunks = text.match(/[^.!?…]+[.!?…]*|[.!?…]+/gu)
+            .map(chunk => chunk.trim()).filter(Boolean);
+        if (this.speechMethod === 'azure') {
+            this.speechChunks = this.createAzureChunks(this.speechChunks);
+            this.azureAbortController = new AbortController();
+            this.azureRequests = new Map();
+        }
+        this.speechChunkIndex = 0;
+        this.speechState = 'reading';
+        this.updateSpeechControls();
+        this.speakNextChunk();
+    }
+
+    speakNextChunk() {
+        if (this.speechState !== 'reading') return;
+        if (this.speechChunkIndex >= this.speechChunks.length) {
+            if (this.speechMethod === 'azure') this.releaseAzureAudio();
+            this.speechState = 'idle';
+            this.updateSpeechControls('Чтение завершено.');
+            return;
+        }
+        if (this.speechMethod === 'azure') {
+            this.speakAzureChunk(this.speechSession);
+            return;
+        }
+
+        const session = this.speechSession;
+        const utterance = new window.SpeechSynthesisUtterance(this.speechChunks[this.speechChunkIndex]);
+        utterance.lang = 'ru-RU';
+        utterance.voice = this.readingVoice;
+        utterance.rate = this.readingRate;
+        this.activeUtterance = utterance;
+        utterance.onend = () => {
+            if (session !== this.speechSession) return;
+            this.activeUtterance = null;
+            this.speechChunkIndex++;
+            this.speakNextChunk();
+        };
+        utterance.onerror = event => {
+            if (session !== this.speechSession) return;
+            console.error('Error reading story:', event.error);
+            this.stopReading('Не удалось прочитать рассказ. Попробуйте ещё раз или выберите другой голос.');
+        };
+        try {
+            window.speechSynthesis.speak(utterance);
+        } catch (error) {
+            console.error('Error starting speech:', error);
+            this.stopReading('Не удалось начать чтение. Попробуйте ещё раз.');
+        }
+    }
+
+    toggleSpeechPause() {
+        if (this.speechMethod === 'azure') {
+            if (this.speechState === 'reading' && this.azureAudio) {
+                this.speechState = 'paused';
+                this.azureAudio.pause();
+                this.updateSpeechControls();
+            } else if (this.speechState === 'paused') {
+                if (this.azureAudioReady) this.playAzureAudio(this.speechSession);
+                else {
+                    this.speechState = 'reading';
+                    this.speakNextChunk();
+                }
+            }
+            return;
+        }
+        if (this.speechState === 'idle') return;
+        if (this.speechState === 'reading') {
+            this.speechState = 'paused';
+            window.speechSynthesis.pause();
+        } else {
+            this.speechState = 'reading';
+            window.speechSynthesis.resume();
+            if (!this.activeUtterance) this.speakNextChunk();
+        }
+        this.updateSpeechControls();
+    }
+
+    stopReading(message) {
+        this.speechSession++;
+        this.speechState = 'idle';
+        this.activeUtterance = null;
+        if (this.azureAbortController) this.azureAbortController.abort();
+        this.azureAbortController = null;
+        this.azureRequests = new Map();
+        this.releaseAzureAudio();
+        if (this.speechSupported) {
+            window.speechSynthesis.cancel();
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        }
+        this.updateSpeechControls(message);
+    }
+
+    createAzureChunks(sentences) {
+        const chunks = [];
+        let chunk = '';
+        const append = part => {
+            if (chunk.length + part.length > this.azureSpeech.maxTextLength) {
+                chunks.push(chunk.trim());
+                chunk = '';
+            }
+            chunk += part;
+        };
+        sentences.forEach(sentence => {
+            if (sentence.length + 1 <= this.azureSpeech.maxTextLength) {
+                append(`${sentence} `);
+            } else {
+                for (const word of sentence.match(/\S+\s*/gu)) {
+                    if (word.length <= this.azureSpeech.maxTextLength) append(word);
+                    else for (const character of word) append(character);
+                }
+                append(' ');
+            }
+        });
+        if (chunk.trim()) chunks.push(chunk.trim());
+        return chunks.filter(Boolean);
+    }
+
+    requestAzureChunk(index, session) {
+        const text = this.speechChunks[index];
+        const voice = this.readingVoice.voiceURI;
+        const key = `${voice}\n${text}`;
+        if (this.azureAudioCache.has(key)) {
+            return Promise.resolve({ blob: this.azureAudioCache.get(key) });
+        }
+        if (!this.azureRequests.has(index)) {
+            const request = fetch('/api/speech/synthesize', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text, voice }),
+                signal: this.azureAbortController.signal
+            }).then(async response => {
+                if (!response.ok) throw new Error(`Speech synthesis HTTP ${response.status}`);
+                if (!response.headers.get('content-type')?.startsWith('audio/mpeg')) {
+                    throw new Error('Invalid speech audio response');
+                }
+                const blob = await response.blob();
+                if (!blob.size || blob.size > 2 * 1024 * 1024) throw new Error('Invalid speech audio size');
+                if (session === this.speechSession) {
+                    if (this.azureAudioCache.size >= 32) {
+                        this.azureAudioCache.delete(this.azureAudioCache.keys().next().value);
+                    }
+                    this.azureAudioCache.set(key, blob);
+                }
+                return { blob };
+            // Keep prefetch failures until that segment is needed, without an unhandled rejection.
+            }).catch(error => ({ error }));
+            this.azureRequests.set(index, request);
+        }
+        return this.azureRequests.get(index);
+    }
+
+    async speakAzureChunk(session) {
+        this.speechState = 'loading';
+        this.updateSpeechControls();
+        try {
+            const result = await this.requestAzureChunk(this.speechChunkIndex, session);
+            if (session !== this.speechSession) return;
+            if (result.error) throw result.error;
+            this.releaseAzureAudio(false);
+            this.azureAudioUrl = URL.createObjectURL(result.blob);
+            const audio = this.azureAudio || new Audio();
+            this.azureAudio = audio;
+            this.azureAudioReady = true;
+            audio.src = this.azureAudioUrl;
+            audio.playbackRate = this.readingRate;
+            audio.onended = () => {
+                if (session !== this.speechSession) return;
+                this.releaseAzureAudio(false);
+                this.speechChunkIndex++;
+                this.speakNextChunk();
+            };
+            audio.onerror = () => {
+                if (session !== this.speechSession) return;
+                console.error('Error playing Azure Speech audio:', audio.error?.code);
+                this.stopReading('Не удалось воспроизвести аудио. Попробуйте ещё раз.');
+            };
+            await this.playAzureAudio(session);
+            if (session === this.speechSession && this.speechState !== 'idle' &&
+                this.speechChunkIndex + 1 < this.speechChunks.length) {
+                this.requestAzureChunk(this.speechChunkIndex + 1, session);
+            }
+        } catch (error) {
+            if (session !== this.speechSession) return;
+            console.error('Error synthesizing story:', error);
+            this.stopReading('Не удалось получить аудио Azure Speech. Попробуйте ещё раз или выберите «Браузер».');
+        }
+    }
+
+    async playAzureAudio(session) {
+        if (session !== this.speechSession || !this.azureAudioReady) return;
+        const index = this.speechChunkIndex;
+        this.speechState = 'reading';
+        this.updateSpeechControls();
+        try {
+            await this.azureAudio.play();
+        } catch (error) {
+            if (session !== this.speechSession || index !== this.speechChunkIndex) return;
+            if (this.speechState === 'paused' && error.name === 'AbortError') return;
+            if (error.name === 'NotAllowedError') {
+                this.speechState = 'awaiting-play';
+                this.updateSpeechControls();
+            } else {
+                console.error('Error starting audio playback:', error);
+                this.stopReading('Не удалось воспроизвести аудио. Попробуйте ещё раз.');
+            }
+        }
+    }
+
+    releaseAzureAudio(dispose = true) {
+        this.azureAudioReady = false;
+        if (this.azureAudio) {
+            this.azureAudio.onended = null;
+            this.azureAudio.onerror = null;
+            this.azureAudio.pause();
+            this.azureAudio.removeAttribute('src');
+            this.azureAudio.load();
+            if (dispose) this.azureAudio = null;
+        }
+        if (this.azureAudioUrl) {
+            URL.revokeObjectURL(this.azureAudioUrl);
+            this.azureAudioUrl = null;
+        }
     }
 
     initializeEventListeners() {
@@ -35,6 +426,9 @@ class RussianStoryGenerator {
 
         try {
             this.isLoading = true;
+            this.speechStoryReady = false;
+            this.stopReading();
+            this.azureAudioCache.clear();
             button.disabled = true;
             button.textContent = 'Создаём рассказ...';
             
@@ -62,6 +456,8 @@ class RussianStoryGenerator {
             
             this.currentStory = data.story;
             this.currentTitle = data.title || 'Рассказ';
+            this.speechStoryReady = Boolean(this.currentStory.trim());
+            this.updateSpeechControls();
             
             storyTitle.textContent = this.currentTitle;
             storyContent.textContent = this.currentStory;

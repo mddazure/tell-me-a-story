@@ -4,6 +4,7 @@ const helmet = require('helmet');
 const path = require('path');
 const { OpenAIClient } = require('@azure/openai');
 const { DefaultAzureCredential, ManagedIdentityCredential } = require('@azure/identity');
+const { createSpeechRouter } = require('./speech');
 require('dotenv').config();
 
 const app = express();
@@ -17,11 +18,13 @@ app.use(helmet({
       styleSrc: ["'self'", "'unsafe-inline'"],
       scriptSrc: ["'self'"],
       imgSrc: ["'self'", "data:", "https:"],
+      mediaSrc: ["'self'", "blob:"],
     },
   },
 }));
 
 app.use(cors());
+app.use('/api/speech', createSpeechRouter());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
