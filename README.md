@@ -56,6 +56,18 @@ docker run -d \
 - 🔤 **Proper Cyrillic**: Uses only printed Cyrillic characters (печатные буквы)
 - 🏛️ **Cultural Themes**: Russia-focused content and contexts
 
+#### Read stories aloud
+
+The Russian version includes **text-to-speech** so you can listen to the generated
+title and story. Choose **browser speech** (the default, using available Russian
+voices on your device) or **Azure AI Speech** (requires server configuration).
+Playback controls let you pause, resume, stop, select a voice, and choose a speed
+of 0.5x, 0.75x, 1x, or 1.25x.
+
+Use the Docker image tag `madedroo/russian-story-generator:ai-browser-voice` for
+both speech options. See the [Russian version README](app/russian-version/README.md#reading-stories-aloud)
+for setup, Azure permissions, browser limitations, and usage details.
+
 ## 🎮 Features (Both Versions)
 
 - 📊 **CEFR Proficiency Levels**: A1 (Beginner) to C2 (Mastery)
